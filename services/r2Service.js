@@ -126,28 +126,34 @@ async function removeLocalFile(localPath) {
 }
 
 async function uploadFile(localPath, { folder, title, originalName, contentType, fallbackExtension }) {
-  const bucket = process.env.R2_BUCKET;
-  if (!bucket) throw new Error('R2_BUCKET haijawekwa kwenye env.');
+  try {
+    const bucket = process.env.R2_BUCKET;
+    if (!bucket) throw new Error('R2_BUCKET haijawekwa kwenye env.');
 
-  const extension = path.extname(originalName || localPath) || fallbackExtension;
-  const key = `${folder}/${Date.now()}_${safeKeyPart(title)}${extension}`;
-  const stat = await fsp.stat(localPath);
+    const extension = (path.extname(originalName || localPath) || fallbackExtension || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9.]/g, '')
+      .slice(0, 8);
+    const key = `${folder}/${Date.now()}_${safeKeyPart(title)}${extension}`;
+    const stat = await fsp.stat(localPath);
 
-  await s3.send(new PutObjectCommand({
-    Bucket: bucket,
-    Key: key,
-    Body: fs.createReadStream(localPath),
-    ContentLength: stat.size,
-    ContentType: contentType || 'application/octet-stream',
-  }));
+    await s3.send(new PutObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Body: fs.createReadStream(localPath),
+      ContentLength: stat.size,
+      ContentType: contentType || 'application/octet-stream',
+    }));
 
-  await removeLocalFile(localPath);
-
-  return {
-    url: publicUrlForKey(key),
-    key,
-    bytes: stat.size,
-  };
+    return {
+      url: publicUrlForKey(key),
+      key,
+      bytes: stat.size,
+    };
+  } finally {
+    // Temp files are removed whether the upload worked or not.
+    await removeLocalFile(localPath);
+  }
 }
 
 async function uploadAudio(localPath, { title, originalName, contentType }) {

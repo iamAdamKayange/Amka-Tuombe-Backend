@@ -6,6 +6,9 @@ const {
 } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 const PushDeviceToken = require('../models/PushDeviceToken');
+const { resolveMediaUrl } = require('./mediaUrl');
+
+const FCM_BATCH_SIZE = 500;
 
 let initialized = false;
 let unavailableReason = null;
@@ -56,7 +59,7 @@ function initializeFirebaseAdmin() {
     }
 
     unavailableReason =
-      'Firebase Admin credentials missing. Set FIREBASE_SERVICE_ACCOUNT_BASE64 or FIREBASE_SERVICE_ACCOUNT_JSON on Render.';
+      'Firebase Admin credentials missing. Set FIREBASE_SERVICE_ACCOUNT_BASE64 or FIREBASE_SERVICE_ACCOUNT_JSON in .env.';
     console.warn(unavailableReason);
     return false;
   } catch (error) {
@@ -81,10 +84,23 @@ function androidChannelFor(type) {
   }
 }
 
+// Sends to every active device, 500 tokens per FCM request.
 async function sendPushToAll(notification) {
   if (!notification || !initializeFirebaseAdmin()) return;
 
-  const tokens = await PushDeviceToken.findActiveTokens();
+  let afterId = null;
+  for (;;) {
+    const page = await PushDeviceToken.findActiveTokenPage({ limit: FCM_BATCH_SIZE, afterId });
+    if (page.length === 0) break;
+    await sendPushToTokens(page.map((row) => row.token), notification);
+    if (page.length < FCM_BATCH_SIZE) break;
+    afterId = page[page.length - 1].id;
+  }
+}
+
+async function sendPushToUser(userId, notification) {
+  if (!userId || !notification || !initializeFirebaseAdmin()) return;
+  const tokens = await PushDeviceToken.findActiveTokensForUser(userId);
   await sendPushToTokens(tokens, notification);
 }
 
@@ -111,7 +127,7 @@ async function sendPushToTokens(tokens, notification) {
       notificationId: String(notification.id || ''),
       type: String(notification.type || ''),
       mediaId: String(notification.media_id || ''),
-      url: String(notification.url || ''),
+      url: String(resolveMediaUrl(notification.url) || ''),
     },
     android: {
       priority: 'high',
@@ -161,4 +177,5 @@ async function sendPushToTokens(tokens, notification) {
 module.exports = {
   sendPushToAll,
   sendPushToAdmins,
+  sendPushToUser,
 };

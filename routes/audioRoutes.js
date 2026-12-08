@@ -1,21 +1,15 @@
 const express = require('express');
-const {
-  getAllAudio,
-  getAudioById,
-  createAudio,
-  updateAudio,
-  deleteAudio,
-} = require('../controllers/audioController');
+const c = require('../controllers/audioController');
 const auth = require('../middleware/auth');
 const admin = require('../middleware/admin');
-const upload = require('../middleware/upload'); // Reuse multer config
+const { upload } = require('../middleware/upload');
+const { validateBody } = require('../middleware/validate');
+const { uuidParam } = require('../utils/helpers');
+
 const router = express.Router();
+router.param('id', uuidParam);
 
-// Public routes
-router.get('/', getAllAudio);
-router.get('/:id', getAudioById);
-
-// Admin route for file upload (multipart/form-data)
+router.get('/', c.getAllAudio);
 router.post(
   '/upload',
   auth,
@@ -24,12 +18,10 @@ router.post(
     { name: 'audio', maxCount: 1 },
     { name: 'cover', maxCount: 1 },
   ]),
-  createAudio,
+  c.createAudio,
 );
-router.patch('/:id', auth, admin, updateAudio);
-router.delete('/:id', auth, admin, deleteAudio);
-
-// (Optional) JSON endpoint for URL-based audio – if needed
-// router.post('/', auth, createAudio);
+router.get('/:id', c.getAudioById);
+router.patch('/:id', auth, admin, validateBody('updateMedia'), c.updateAudio);
+router.delete('/:id', auth, admin, c.deleteAudio);
 
 module.exports = router;

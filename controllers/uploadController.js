@@ -1,5 +1,6 @@
 const axios = require('axios');
 const { createDirectUpload, uploadImage } = require('../services/r2Service');
+const { resolveMediaUrl, publicBaseUrl } = require('../services/mediaUrl');
 
 function cleanTitle(value) {
   return (value || 'amka_tuombe_upload')
@@ -14,14 +15,17 @@ function cleanTitle(value) {
 async function createCloudflareStreamUpload({ title, fileSize }) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
   const apiToken = process.env.CLOUDFLARE_API_TOKEN;
-
   if (!accountId || !apiToken) {
-    throw new Error('Cloudflare Stream env hazijakamilika.');
+    const error = new Error('Cloudflare Stream env hazijakamilika.');
+    error.status = 500;
+    throw error;
   }
 
   const uploadLength = Number(fileSize);
   if (!Number.isFinite(uploadLength) || uploadLength <= 0) {
-    throw new Error('Ukubwa wa video haujatumwa vizuri.');
+    const error = new Error('Ukubwa wa video haujatumwa vizuri.');
+    error.status = 400;
+    throw error;
   }
 
   const uploadName = Buffer.from(title || 'amka_tuombe_video').toString('base64');
@@ -36,23 +40,21 @@ async function createCloudflareStreamUpload({ title, fileSize }) {
         'Upload-Metadata': `name ${uploadName}`,
       },
       maxBodyLength: Infinity,
+      timeout: 20000,
       validateStatus: (status) => status >= 200 && status < 300,
     },
   );
 
   const uploadUrl = response.headers.location;
-  const uid = response.headers['stream-media-id'] ||
-    response.headers['stream-media-uid'];
-
-  if (!uploadUrl || !uid) {
-    throw new Error('Cloudflare haijarudisha upload URL au video ID.');
-  }
+  const uid = response.headers['stream-media-id'] || response.headers['stream-media-uid'];
+  if (!uploadUrl || !uid) throw new Error('Cloudflare haijarudisha upload URL au video ID.');
 
   return {
     provider: 'cloudflare_stream',
     uploadProtocol: 'tus',
     uploadUrl,
     uid,
+    streamUid: uid,
     playbackUrl: `https://videodelivery.net/${uid}/manifest/video.m3u8`,
     thumbnailUrl: `https://videodelivery.net/${uid}/thumbnails/thumbnail.jpg?time=2s`,
     expiresIn: Number(process.env.CF_UPLOAD_EXPIRY || 3600),
@@ -60,14 +62,12 @@ async function createCloudflareStreamUpload({ title, fileSize }) {
 }
 
 function isStreamQuotaError(err) {
-  const status = err.response?.status;
   const message =
     err.response?.data?.errors?.[0]?.message ||
     err.response?.data?.message ||
     err.response?.data?.error ||
     '';
-
-  return status === 413 &&
+  return err.response?.status === 413 &&
     /storage capacity exceeded|storage quota|purchase more minutes/i.test(message);
 }
 
@@ -79,14 +79,14 @@ function createR2VideoUpload({ req, title }) {
     fallbackExtension: '.mp4',
     expiresIn: Number(process.env.CF_UPLOAD_EXPIRY || 3600),
   });
-  const playbackUrl = `${req.protocol}://${req.get('host')}/api/media/r2/${encodeURI(upload.key)}`;
 
   return {
     provider: 'cloudflare_r2',
     uploadProtocol: 'put',
     uploadUrl: upload.uploadUrl,
     key: upload.key,
-    playbackUrl,
+    // The app sends this back on create; the API stores only the key.
+    playbackUrl: resolveMediaUrl(upload.key, req),
     thumbnailUrl: '',
     expiresIn: upload.expiresIn,
     fallbackReason: 'cloudflare_stream_quota',
@@ -94,88 +94,63 @@ function createR2VideoUpload({ req, title }) {
 }
 
 exports.getUploadSignature = async (req, res) => {
-  try {
-    const supportedTypes = new Set(['video', 'audio', 'image']);
-    const type = supportedTypes.has(req.query.type) ? req.query.type : 'video';
-    const title = cleanTitle(req.query.title);
+  const type = ['video', 'audio', 'image'].includes(req.query.type) ? req.query.type : 'video';
+  const title = cleanTitle(req.query.title);
+  const base = publicBaseUrl(req);
 
-    if (type === 'video') {
-      try {
-        const upload = await createCloudflareStreamUpload({
-          title,
-          fileSize: req.query.fileSize,
-        });
-        return res.json(upload);
-      } catch (err) {
-        if (isStreamQuotaError(err)) {
-          console.warn('Cloudflare Stream quota exceeded. Falling back to R2 video upload.');
-          return res.json(createR2VideoUpload({ req, title }));
-        }
-        throw err;
-      }
-    }
-
-    if (type === 'audio') {
-      return res.json({
-        provider: 'cloudflare_r2',
-        uploadMode: 'backend_multipart',
-        uploadUrl: `${req.protocol}://${req.get('host')}/api/audio/upload`,
-      });
-    }
-
+  if (type === 'audio') {
     return res.json({
       provider: 'cloudflare_r2',
       uploadMode: 'backend_multipart',
-      uploadUrl: `${req.protocol}://${req.get('host')}/api/upload/image`,
+      uploadUrl: `${base}/api/audio/upload`,
     });
-  } catch (err) {
-    const status = err.response?.status || 500;
-    const cloudflareError =
-      err.response?.data?.errors?.[0]?.message ||
-      err.response?.data?.message ||
-      err.response?.data?.error;
-    const quotaExceeded =
-      status === 413 &&
-      /storage capacity exceeded|storage quota|purchase more minutes/i.test(
-        cloudflareError || '',
-      );
-    const message = quotaExceeded
-      ? 'Cloudflare Stream storage quota imejaa. Futa videos kwenye Cloudflare Stream dashboard au nunua/ongeza minutes ili uendelee ku-upload.'
-      : status === 413
-        ? `Cloudflare Stream imekataa video hii. Angalia Stream account limits. ${cloudflareError || ''}`.trim()
-        : cloudflareError || err.message;
+  }
+  if (type === 'image') {
+    return res.json({
+      provider: 'cloudflare_r2',
+      uploadMode: 'backend_multipart',
+      uploadUrl: `${base}/api/upload/image`,
+    });
+  }
 
-    console.error('Upload signature error:', {
-      status,
-      message,
-      cloudflare: err.response?.data,
+  try {
+    return res.json(await createCloudflareStreamUpload({ title, fileSize: req.query.fileSize }));
+  } catch (err) {
+    if (isStreamQuotaError(err)) {
+      console.warn('Cloudflare Stream quota exceeded. Falling back to R2 video upload.');
+      return res.json(createR2VideoUpload({ req, title }));
+    }
+    if (!err.response) throw err;
+
+    const status = err.response.status;
+    const cloudflareError =
+      err.response.data?.errors?.[0]?.message ||
+      err.response.data?.message ||
+      err.response.data?.error;
+    console.error('Upload signature error:', { status, cloudflare: err.response.data });
+    return res.status(status >= 400 && status < 600 ? status : 502).json({
+      error: status === 413
+        ? `Cloudflare Stream imekataa video hii. Angalia Stream account limits. ${cloudflareError || ''}`.trim()
+        : cloudflareError || 'Cloudflare imekataa ombi la upload',
     });
-    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
   }
 };
 
 exports.uploadImage = async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'Image file required' });
-    }
+  if (!req.file) return res.status(400).json({ error: 'Picha inahitajika' });
 
-    const result = await uploadImage(req.file.path, {
-      title: req.body.title || 'cover',
-      originalName: req.file.originalname,
-      contentType: req.file.mimetype,
-    });
-    const url = `${req.protocol}://${req.get('host')}/api/media/r2/${encodeURI(result.key)}`;
+  const result = await uploadImage(req.file.path, {
+    title: req.body?.title || 'cover',
+    originalName: req.file.originalname,
+    contentType: req.file.mimetype,
+  });
+  const url = resolveMediaUrl(result.key, req);
 
-    return res.status(201).json({
-      provider: 'cloudflare_r2',
-      secure_url: url,
-      url,
-      key: result.key,
-      bytes: result.bytes,
-    });
-  } catch (error) {
-    console.error('R2 image upload error:', error);
-    return res.status(500).json({ error: error.message });
-  }
+  return res.status(201).json({
+    provider: 'cloudflare_r2',
+    secure_url: url,
+    url,
+    key: result.key,
+    bytes: result.bytes,
+  });
 };

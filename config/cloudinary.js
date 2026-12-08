@@ -1,4 +1,3 @@
-// config/cloudinary.js
 const cloudinary = require('cloudinary').v2;
 
 cloudinary.config({
@@ -6,9 +5,5 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
-
-if (process.env.CLOUDINARY_CLOUD_NAME) {
-  console.log('Cloudinary config loaded:', process.env.CLOUDINARY_CLOUD_NAME);
-}
 
 module.exports = cloudinary;

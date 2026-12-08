@@ -1,19 +1,45 @@
 const rateLimit = require('express-rate-limit');
 
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
-  message: { error: 'Too many login attempts, please try after 15 minutes' },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
+function limiter(windowMinutes, max, error) {
+  return rateLimit({
+    windowMs: windowMinutes * 60 * 1000,
+    max,
+    message: { error },
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+}
 
-const apiLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: Number(process.env.API_RATE_LIMIT || 300),
-  message: { error: 'Too many requests, please try later.' },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
+const authLimiter = limiter(
+  15,
+  Number(process.env.AUTH_RATE_LIMIT || 10),
+  'Majaribio mengi mno, jaribu tena baada ya dakika 15',
+);
 
-module.exports = { authLimiter, apiLimiter };
+const passwordResetLimiter = limiter(
+  60,
+  Number(process.env.RESET_RATE_LIMIT || 5),
+  'Maombi mengi ya kubadili password, jaribu tena baadaye',
+);
+
+const apiLimiter = limiter(
+  15,
+  Number(process.env.API_RATE_LIMIT || 600),
+  'Maombi mengi mno, jaribu tena baadaye',
+);
+
+const prayerLimiter = limiter(
+  15,
+  Number(process.env.PRAYER_RATE_LIMIT || 5),
+  'Umetuma maombi mengi kwa muda mfupi. Jaribu tena baadaye.',
+);
+
+const viewLimiter = limiter(15, 120, 'Maombi mengi mno');
+
+module.exports = {
+  authLimiter,
+  passwordResetLimiter,
+  apiLimiter,
+  prayerLimiter,
+  viewLimiter,
+};
