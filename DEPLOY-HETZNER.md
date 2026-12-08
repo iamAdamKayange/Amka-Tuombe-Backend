@@ -38,6 +38,21 @@ chown -R deploy:deploy /home/deploy/.ssh
 mkdir -p /opt/amka && chown deploy:deploy /opt/amka
 ```
 
+## 1b. Server tayari ina nginx (tovuti zingine)?
+
+Usiwashe Caddy, kwa sababu itagongana na nginx kwenye port 80/443. Acha `COMPOSE_PROFILES` tupu ndani ya `.env`.
+API itasikiliza `127.0.0.1:5050` pekee, na nginx itaipelekea maombi:
+
+```bash
+cd /opt/amka && set -a && . ./.env && set +a
+cp deploy/nginx-amka.conf /etc/nginx/sites-available/amka
+sed -i "s/__DOMAIN__/$DOMAIN/g; s/__API_PORT__/${API_PORT:-5050}/g" /etc/nginx/sites-available/amka
+ln -sf /etc/nginx/sites-available/amka /etc/nginx/sites-enabled/amka
+nginx -t && systemctl reload nginx
+apt install -y certbot python3-certbot-nginx   # kama haipo
+certbot --nginx -d "$DOMAIN" --redirect -m "$ACME_EMAIL" --agree-tos -n
+```
+
 ## 2. Weka code na `.env`
 
 ```bash
