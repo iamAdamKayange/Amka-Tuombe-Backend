@@ -1,85 +1,206 @@
 const pool = require('../config/db');
 
+const SELECT_TEACHING = `
+  SELECT t.*,
+         u.full_name AS author_name,
+         s.title AS series_title,
+         CASE
+           WHEN $1::uuid IS NULL THEN FALSE
+           ELSE EXISTS (
+             SELECT 1 FROM likes l WHERE l.teaching_id = t.id AND l.user_id = $1::uuid
+           )
+         END AS is_liked
+  FROM teachings t
+  LEFT JOIN users u ON t.created_by = u.id
+  LEFT JOIN series s ON t.series_id = s.id
+`;
+
 class Teaching {
-  // Create from YouTube URL
-  static async create({ title, description, url, thumbnail, duration, createdBy, cloudinaryPublicId }) {
-    const query = `
-      INSERT INTO teachings (title, description, url, thumbnail, duration, created_by, cloudinary_public_id, status, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, 'completed', NOW())
-      RETURNING *
-    `;
-    const values = [title, description, url, thumbnail, duration, createdBy, cloudinaryPublicId || null];
-    const { rows } = await pool.query(query, values);
-    return rows[0];
-  }
-
-  // Create pending (for file upload)
-  static async createPending({ title, description, createdBy }) {
-    const query = `
-      INSERT INTO teachings (title, description, status, created_by, created_at)
-      VALUES ($1, $2, 'processing', $3, NOW())
-      RETURNING id, title, description, status
-    `;
-    const { rows } = await pool.query(query, [title, description, createdBy]);
-    return rows[0];
-  }
-
-  // Update after Cloudinary upload
-  static async updateVideoDetails(id, videoUrl, duration, thumbnail) {
-    await pool.query(
-      `UPDATE teachings SET video_url = $1, duration = $2, thumbnail = $3, status = 'completed', updated_at = NOW() WHERE id = $4`,
-      [videoUrl, duration, thumbnail, id]
-    );
-  }
-
-  static async findAll(limit = 20, offset = 0) {
+  static async create({
+    title,
+    description,
+    url,
+    thumbnail,
+    duration,
+    createdBy,
+    cloudinaryPublicId,
+    streamUid,
+    seriesId,
+    status = 'completed',
+  }) {
     const { rows } = await pool.query(
-      `SELECT t.*, u.full_name as author_name
-       FROM teachings t
-       LEFT JOIN users u ON t.created_by = u.id
+      `INSERT INTO teachings (
+         title, description, url, video_url, thumbnail, duration, created_by,
+         cloudinary_public_id, stream_uid, series_id, status, created_at
+       )
+       VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+       RETURNING *`,
+      [
+        title,
+        description || '',
+        url,
+        thumbnail || null,
+        duration || null,
+        createdBy,
+        cloudinaryPublicId || null,
+        streamUid || null,
+        seriesId || null,
+        status,
+      ],
+    );
+    return rows[0];
+  }
+
+  static async findAll({ limit = 20, offset = 0, userId = null, seriesId = null, search = null } = {}) {
+    const { rows } = await pool.query(
+      `${SELECT_TEACHING}
        WHERE t.status = 'completed'
+         AND ($2::uuid IS NULL OR t.series_id = $2::uuid)
+         AND ($3::text IS NULL OR t.title ILIKE $3 OR t.description ILIKE $3)
        ORDER BY t.created_at DESC
-       LIMIT $1 OFFSET $2`,
-      [limit, offset]
+       LIMIT $4 OFFSET $5`,
+      [userId, seriesId, search, limit, offset],
     );
     return rows;
   }
 
-  static async findById(id) {
+  static async findById(id, userId = null) {
+    const { rows } = await pool.query(`${SELECT_TEACHING} WHERE t.id = $2`, [userId, id]);
+    return rows[0];
+  }
+
+  static async findAllForAdmin({ limit = 50, offset = 0 } = {}) {
     const { rows } = await pool.query(
-      `SELECT t.*, u.full_name as author_name
-       FROM teachings t
-       LEFT JOIN users u ON t.created_by = u.id
-       WHERE t.id = $1`,
-      [id]
+      `${SELECT_TEACHING}
+       ORDER BY t.created_at DESC
+       LIMIT $2 OFFSET $3`,
+      [null, limit, offset],
     );
-    return rows[0];
+    return rows;
   }
 
-  static async findByUrl(url) {
-    const { rows } = await pool.query('SELECT * FROM teachings WHERE url = $1', [url]);
-    return rows[0];
+  // Atomic like toggle. Returns { liked, likesCount }.
+  static async toggleLike(id, userId) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const inserted = await client.query(
+        `INSERT INTO likes (teaching_id, user_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING RETURNING 1`,
+        [id, userId],
+      );
+      let liked;
+      if (inserted.rowCount > 0) {
+        await client.query('UPDATE teachings SET likes_count = likes_count + 1 WHERE id = $1', [id]);
+        liked = true;
+      } else {
+        await client.query('DELETE FROM likes WHERE teaching_id = $1 AND user_id = $2', [id, userId]);
+        await client.query(
+          'UPDATE teachings SET likes_count = GREATEST(likes_count - 1, 0) WHERE id = $1',
+          [id],
+        );
+        liked = false;
+      }
+      const { rows } = await client.query('SELECT likes_count FROM teachings WHERE id = $1', [id]);
+      await client.query('COMMIT');
+      return { liked, likesCount: rows[0]?.likes_count ?? 0 };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
-  static async incrementLikes(id) {
-    await pool.query('UPDATE teachings SET likes_count = likes_count + 1 WHERE id = $1', [id]);
-  }
-
-  static async decrementLikes(id) {
-    await pool.query('UPDATE teachings SET likes_count = GREATEST(likes_count - 1, 0) WHERE id = $1', [id]);
+  static async incrementViews(id) {
+    const { rows } = await pool.query(
+      `UPDATE teachings SET views_count = COALESCE(views_count, 0) + 1
+       WHERE id = $1 RETURNING views_count`,
+      [id],
+    );
+    return rows[0]?.views_count ?? null;
   }
 
   static async incrementDownloads(id) {
-    await pool.query('UPDATE teachings SET downloads_count = COALESCE(downloads_count, 0) + 1 WHERE id = $1', [id]);
+    await pool.query(
+      'UPDATE teachings SET downloads_count = COALESCE(downloads_count, 0) + 1 WHERE id = $1',
+      [id],
+    );
   }
-  static async update(id, { title, description, thumbnail, duration }) {
+
+  static async update(id, { title, description, thumbnail, duration, seriesId }) {
     const { rows } = await pool.query(
       `UPDATE teachings
-       SET title = $1, description = $2, thumbnail = $3, duration = $4
-       WHERE id = $5
+       SET title = $1,
+           description = $2,
+           thumbnail = $3,
+           duration = $4,
+           series_id = CASE WHEN $6::boolean THEN $5::uuid ELSE series_id END
+       WHERE id = $7
        RETURNING *`,
-      [title, description, thumbnail || null, duration || null, id],
+      [
+        title,
+        description,
+        thumbnail || null,
+        duration || null,
+        seriesId || null,
+        seriesId !== undefined,
+        id,
+      ],
     );
+    return rows[0];
+  }
+
+  static async setStatus(id, status) {
+    const { rows } = await pool.query(
+      'UPDATE teachings SET status = $1 WHERE id = $2 RETURNING *',
+      [status, id],
+    );
+    return rows[0];
+  }
+
+  static async markAnnounced(id) {
+    const { rows } = await pool.query(
+      `UPDATE teachings SET announced_at = NOW()
+       WHERE id = $1 AND announced_at IS NULL
+       RETURNING *`,
+      [id],
+    );
+    return rows[0] || null;
+  }
+
+  static async setDownloadUrl(id, downloadUrl) {
+    await pool.query('UPDATE teachings SET download_url = $1 WHERE id = $2', [downloadUrl, id]);
+  }
+
+  static async findProcessingStreams(limit = 20) {
+    const { rows } = await pool.query(
+      `SELECT * FROM teachings
+       WHERE status = 'processing'
+         AND stream_uid IS NOT NULL
+         AND created_at > NOW() - INTERVAL '3 days'
+       ORDER BY created_at ASC
+       LIMIT $1`,
+      [limit],
+    );
+    return rows;
+  }
+
+  static async findStreamsMissingDownloads(limit = 5) {
+    const { rows } = await pool.query(
+      `SELECT * FROM teachings
+       WHERE status = 'completed'
+         AND stream_uid IS NOT NULL
+         AND download_url IS NULL
+       ORDER BY created_at DESC
+       LIMIT $1`,
+      [limit],
+    );
+    return rows;
+  }
+
+  static async findByStreamUid(uid) {
+    const { rows } = await pool.query('SELECT * FROM teachings WHERE stream_uid = $1', [uid]);
     return rows[0];
   }
 
@@ -89,10 +210,11 @@ class Teaching {
       await client.query('BEGIN');
       await client.query('DELETE FROM likes WHERE teaching_id = $1', [id]);
       await client.query('DELETE FROM comments WHERE teaching_id = $1', [id]);
-      const { rows } = await client.query(
-        'DELETE FROM teachings WHERE id = $1 RETURNING *',
+      await client.query(
+        "DELETE FROM watch_progress WHERE media_type = 'video' AND media_id = $1",
         [id],
       );
+      const { rows } = await client.query('DELETE FROM teachings WHERE id = $1 RETURNING *', [id]);
       await client.query('COMMIT');
       return rows[0];
     } catch (error) {
@@ -105,4 +227,3 @@ class Teaching {
 }
 
 module.exports = Teaching;
-

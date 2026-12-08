@@ -1,146 +1,129 @@
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
 const User = require('../models/User');
-const { validateUser } = require('../middleware/validate');
+const PasswordReset = require('../models/PasswordReset');
+const { signToken } = require('../utils/token');
+const { serializeUser } = require('../services/serializers');
+const { sendPasswordResetCode } = require('../services/emailService');
 const { deleteObject, extractR2Key, uploadImage } = require('../services/r2Service');
 
-function serializeUser(user) {
-  return {
-    id: user.id,
-    email: user.email,
-    fullName: user.full_name,
-    full_name: user.full_name,
-    role: user.role,
-    avatarUrl: user.avatar_url || null,
-    avatar_url: user.avatar_url || null,
-  };
+const BCRYPT_ROUNDS = 10;
+
+function authResponse(user, req) {
+  return { token: signToken(user), user: serializeUser(user, req) };
 }
 
 exports.register = async (req, res) => {
+  const { email, password, fullName } = req.body;
+  const existing = await User.findByEmail(email);
+  if (existing) return res.status(400).json({ error: 'Email hii tayari imesajiliwa' });
+
+  const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
   try {
-    const { error } = validateUser(req.body);
-    if (error) return res.status(400).json({ error: error.details[0].message });
-
-    const { email, password, fullName } = req.body;
-    const existing = await User.findByEmail(email);
-    if (existing) return res.status(400).json({ error: 'Email already registered' });
-
-    const passwordHash = await bcrypt.hash(password, 10);
     const user = await User.create({ email, passwordHash, fullName, role: 'user' });
-
-    const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role },
-      process.env.JWT_SECRET,
-      { expiresIn: '7d' }
-    );
-
-    res.status(201).json({
-      token,
-      user: serializeUser(user),
-    });
-  } catch (err) {
-    console.error('Register error:', err);
-    res.status(500).json({ error: 'Server error' });
+    return res.status(201).json(authResponse(user, req));
+  } catch (error) {
+    if (error.code === '23505') {
+      return res.status(400).json({ error: 'Email hii tayari imesajiliwa' });
+    }
+    throw error;
   }
 };
 
 exports.login = async (req, res) => {
-  try {
-    const { email, password } = req.body;
-    const user = await User.findByEmail(email);
-    if (!user) return res.status(401).json({ error: 'Invalid credentials' });
-
-    const valid = await bcrypt.compare(password, user.password_hash);
-    if (!valid) return res.status(401).json({ error: 'Invalid credentials' });
-
-    const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role },
-      process.env.JWT_SECRET,
-      { expiresIn: '7d' }
-    );
-
-    res.json({
-      token,
-      user: serializeUser(user),
-    });
-  } catch (err) {
-    console.error('Login error:', err);
-    res.status(500).json({ error: 'Server error' });
-  }
+  const { email, password } = req.body;
+  const user = await User.findByEmail(email);
+  const valid = user ? await bcrypt.compare(password, user.password_hash) : false;
+  if (!valid) return res.status(401).json({ error: 'Email au password si sahihi' });
+  return res.json(authResponse(user, req));
 };
 
 exports.getMe = async (req, res) => {
-  try {
-    const user = await User.findById(req.user.id);
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    return res.json({ user: serializeUser(user) });
-  } catch (err) {
-    console.error('Get profile error:', err);
-    return res.status(500).json({ error: 'Server error' });
-  }
+  const user = await User.findById(req.user.id);
+  if (!user) return res.status(404).json({ error: 'Mtumiaji hajapatikana' });
+  return res.json({ user: serializeUser(user, req) });
 };
 
 exports.updateMe = async (req, res) => {
-  try {
-    const fullName = req.body.fullName?.trim() || req.body.full_name?.trim();
-    const email = req.body.email?.trim()?.toLowerCase();
+  const fullName = req.body.fullName || req.body.full_name;
+  const { email } = req.body;
 
-    if (!fullName || fullName.length < 2 || fullName.length > 100) {
-      return res.status(400).json({ error: 'Full name must be 2 to 100 characters' });
-    }
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ error: 'Valid email is required' });
-    }
-
-    const existing = await User.findByEmail(email);
-    if (existing && existing.id !== req.user.id) {
-      return res.status(400).json({ error: 'Email already registered' });
-    }
-
-    const user = await User.updateProfile(req.user.id, { email, fullName });
-    return res.json({ user: serializeUser(user) });
-  } catch (err) {
-    console.error('Update profile error:', err);
-    return res.status(500).json({ error: 'Server error' });
+  const existing = await User.findByEmail(email);
+  if (existing && existing.id !== req.user.id) {
+    return res.status(400).json({ error: 'Email hii tayari imesajiliwa' });
   }
+
+  const user = await User.updateProfile(req.user.id, { email, fullName });
+  return res.json({ user: serializeUser(user, req) });
 };
 
 exports.uploadAvatar = async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'Profile image required' });
-    }
+  if (!req.file) return res.status(400).json({ error: 'Picha ya profile inahitajika' });
 
-    const result = await uploadImage(req.file.path, {
-      title: `profile_${req.user.id}`,
-      originalName: req.file.originalname,
-      contentType: req.file.mimetype,
-    });
-    const avatarUrl = `${req.protocol}://${req.get('host')}/api/media/r2/${encodeURI(result.key)}`;
-    const user = await User.updateProfile(req.user.id, { avatarUrl });
+  const previous = await User.findById(req.user.id);
+  const result = await uploadImage(req.file.path, {
+    title: `profile_${req.user.id}`,
+    originalName: req.file.originalname,
+    contentType: req.file.mimetype,
+  });
+  const user = await User.updateProfile(req.user.id, { avatarUrl: result.key });
 
-    return res.status(201).json({
-      user: serializeUser(user),
-      avatarUrl,
-      avatar_url: avatarUrl,
-    });
-  } catch (err) {
-    console.error('Upload avatar error:', err);
-    return res.status(500).json({ error: err.message || 'Server error' });
-  }
+  const oldKey = extractR2Key(previous?.avatar_url);
+  if (oldKey && oldKey !== result.key) deleteObject(oldKey).catch(() => {});
+
+  const serialized = serializeUser(user, req);
+  return res.status(201).json({
+    user: serialized,
+    avatarUrl: serialized.avatarUrl,
+    avatar_url: serialized.avatarUrl,
+  });
 };
 
 exports.deleteMe = async (req, res) => {
-  try {
-    const deleted = await User.deleteById(req.user.id);
-    if (!deleted) return res.status(404).json({ error: 'User not found' });
+  const deleted = await User.deleteById(req.user.id);
+  if (!deleted) return res.status(404).json({ error: 'Mtumiaji hajapatikana' });
 
-    const avatarKey = extractR2Key(deleted.avatar_url);
-    if (avatarKey) await deleteObject(avatarKey);
+  const avatarKey = extractR2Key(deleted.avatar_url);
+  if (avatarKey) await deleteObject(avatarKey);
 
-    return res.json({ message: 'Account deleted' });
-  } catch (err) {
-    console.error('Delete account error:', err);
-    return res.status(500).json({ error: 'Server error' });
+  return res.json({ message: 'Akaunti imefutwa' });
+};
+
+exports.changePassword = async (req, res) => {
+  const user = await User.findWithPasswordById(req.user.id);
+  const valid = user ? await bcrypt.compare(req.body.currentPassword, user.password_hash) : false;
+  if (!valid) return res.status(400).json({ error: 'Password ya sasa si sahihi' });
+
+  const passwordHash = await bcrypt.hash(req.body.newPassword, BCRYPT_ROUNDS);
+  const updated = await User.setPassword(user.id, passwordHash);
+  // Other devices are logged out; this one gets a fresh token.
+  return res.json({ message: 'Password imebadilishwa', ...authResponse(updated, req) });
+};
+
+const GENERIC_RESET_MESSAGE =
+  'Kama email hiyo imesajiliwa, tumetuma code ya kubadili password. Angalia inbox au spam.';
+
+exports.forgotPassword = async (req, res) => {
+  const user = await User.findByEmail(req.body.email);
+  if (user) {
+    const { code, ttlMinutes } = await PasswordReset.issue(user.id);
+    await sendPasswordResetCode({
+      to: user.email,
+      name: user.full_name,
+      code,
+      ttlMinutes,
+    }).catch((error) => console.error('Password reset email error:', error.message));
   }
+  // Same answer either way so nobody can discover which emails exist.
+  return res.json({ message: GENERIC_RESET_MESSAGE });
+};
+
+exports.resetPassword = async (req, res) => {
+  const { email, code, newPassword } = req.body;
+  const user = await User.findByEmail(email);
+  const valid = user ? await PasswordReset.consume(user.id, code) : false;
+  if (!valid) return res.status(400).json({ error: 'Code si sahihi au imeisha muda' });
+
+  const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+  const updated = await User.setPassword(user.id, passwordHash);
+  return res.json({ message: 'Password imebadilishwa', ...authResponse(updated, req) });
 };

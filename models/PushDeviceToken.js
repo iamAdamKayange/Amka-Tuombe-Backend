@@ -39,17 +39,19 @@ class PushDeviceToken {
     return rows[0];
   }
 
-  static async findActiveTokens({ limit = 500 } = {}) {
+  // Keyset pagination by id so deactivating tokens mid-send never skips devices.
+  static async findActiveTokenPage({ limit = 500, afterId = null } = {}) {
     const safeLimit = Math.min(Math.max(Number(limit) || 500, 1), 1000);
     const { rows } = await pool.query(
-      `SELECT token
+      `SELECT id, token
        FROM push_device_tokens
        WHERE is_active = true
-       ORDER BY last_seen_at DESC
+         AND ($2::uuid IS NULL OR id > $2::uuid)
+       ORDER BY id ASC
        LIMIT $1`,
-      [safeLimit],
+      [safeLimit, afterId],
     );
-    return rows.map((row) => row.token);
+    return rows;
   }
 
   static async findActiveAdminTokens({ limit = 500 } = {}) {
@@ -65,6 +67,25 @@ class PushDeviceToken {
       [safeLimit],
     );
     return rows.map((row) => row.token);
+  }
+
+  static async findActiveTokensForUser(userId, { limit = 20 } = {}) {
+    const { rows } = await pool.query(
+      `SELECT token
+       FROM push_device_tokens
+       WHERE is_active = true AND user_id = $1
+       ORDER BY last_seen_at DESC
+       LIMIT $2`,
+      [userId, limit],
+    );
+    return rows.map((row) => row.token);
+  }
+
+  static async countActive() {
+    const { rows } = await pool.query(
+      'SELECT COUNT(*)::int AS count FROM push_device_tokens WHERE is_active = true',
+    );
+    return rows[0].count;
   }
 
   static async deactivate(tokens) {

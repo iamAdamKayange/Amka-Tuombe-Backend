@@ -1,12 +1,11 @@
 const express = require('express');
-const {
-  getNotifications,
-  registerDeviceToken,
-} = require('../controllers/notificationController');
+const c = require('../controllers/notificationController');
+const { optionalAuth } = require('../middleware/auth');
+const { validateBody } = require('../middleware/validate');
 
 const router = express.Router();
 
-router.get('/', getNotifications);
-router.post('/device-token', registerDeviceToken);
+router.get('/', c.getNotifications);
+router.post('/device-token', optionalAuth, validateBody('deviceToken'), c.registerDeviceToken);
 
 module.exports = router;

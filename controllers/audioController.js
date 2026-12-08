@@ -1,153 +1,148 @@
 const AudioSermon = require('../models/AudioSermon');
 const Notification = require('../models/Notification');
+const Series = require('../models/Series');
+const { schemas } = require('../middleware/validate');
 const { deleteFile, extractCloudinaryPublicId } = require('../services/cloudinaryService');
 const { uploadAudio, uploadImage, deleteObject, extractR2Key } = require('../services/r2Service');
+const { toStoredMedia } = require('../services/mediaUrl');
+const { serializeAudio } = require('../services/serializers');
 const { emitMediaChanged, emitNotificationChanged } = require('../services/realtimeService');
+const { pagination, searchTerm, isUuid } = require('../utils/helpers');
+const fsp = require('fs').promises;
+
+async function cleanup(files) {
+  await Promise.all(files.filter(Boolean).map((file) => fsp.unlink(file.path).catch(() => {})));
+}
 
 exports.getAllAudio = async (req, res) => {
-  try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 20;
-    const offset = (page - 1) * limit;
-    const audio = await AudioSermon.findAll(limit, offset);
-    res.json(audio);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: err.message });
-  }
+  const { limit, offset } = pagination(req.query, { defaultLimit: 20, maxLimit: 50 });
+  const audio = await AudioSermon.findAll({
+    limit,
+    offset,
+    seriesId: isUuid(req.query.series) ? req.query.series : null,
+    search: searchTerm(req.query.q),
+  });
+  res.json(audio.map((item) => serializeAudio(item, req)));
 };
 
 exports.getAudioById = async (req, res) => {
-  try {
-    const audio = await AudioSermon.findById(req.params.id);
-    if (!audio) return res.status(404).json({ error: 'Audio not found' });
-    await AudioSermon.incrementPlays(req.params.id);
-    res.json(audio);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: err.message });
-  }
+  const audio = await AudioSermon.findById(req.params.id);
+  if (!audio) return res.status(404).json({ error: 'Audio haijapatikana' });
+  await AudioSermon.incrementPlays(req.params.id);
+  res.json(serializeAudio(audio, req));
 };
 
 exports.createAudio = async (req, res) => {
+  const audioFile = req.file || req.files?.audio?.[0];
+  const coverFile = req.files?.cover?.[0] || null;
+
+  if (!audioFile) {
+    await cleanup([coverFile]);
+    return res.status(400).json({ error: 'Faili la audio linahitajika' });
+  }
+  if (!(audioFile.mimetype || '').startsWith('audio/')) {
+    await cleanup([audioFile, coverFile]);
+    return res.status(400).json({ error: 'Faili la audio si sahihi' });
+  }
+
+  const { error, value } = schemas.createAudio.validate(req.body || {}, { stripUnknown: true });
+  if (error) {
+    await cleanup([audioFile, coverFile]);
+    return res.status(400).json({ error: error.details[0].message });
+  }
+  if (value.seriesId && !(await Series.findById(value.seriesId))) {
+    await cleanup([audioFile, coverFile]);
+    return res.status(400).json({ error: 'Series haijapatikana' });
+  }
+
+  let result;
+  let coverResult = null;
   try {
-    const audioFile = req.file || req.files?.audio?.[0];
-    const coverFile = req.files?.cover?.[0] || null;
-
-    if (!audioFile) {
-      return res.status(400).json({ error: 'Audio file required' });
-    }
-
-    if (!req.body.title) {
-      return res.status(400).json({ error: 'Title is required' });
-    }
-
-    if (!req.body.authorName) {
-      return res.status(400).json({ error: 'Author name is required' });
-    }
-
-    console.log('Uploading audio to Cloudflare R2...');
-
-    const result = await uploadAudio(audioFile.path, {
-      title: req.body.title.trim(),
+    result = await uploadAudio(audioFile.path, {
+      title: value.title,
       originalName: audioFile.originalname,
       contentType: audioFile.mimetype,
     });
-    const coverResult = coverFile
-      ? await uploadImage(coverFile.path, {
-          title: `${req.body.title.trim()} cover`,
-          originalName: coverFile.originalname,
-          contentType: coverFile.mimetype,
-        })
-      : null;
-    const audioUrl =
-      `${req.protocol}://${req.get('host')}/api/media/r2/${encodeURI(result.key)}`;
-    const coverUrl = coverResult
-      ? `${req.protocol}://${req.get('host')}/api/media/r2/${encodeURI(coverResult.key)}`
-      : null;
-
-    const audioData = {
-      title: req.body.title.trim(),
-      description: req.body.description ? req.body.description.trim() : '',
-      audioUrl,
-      duration: req.body.duration || '',
-      thumbnail: coverUrl || req.body.thumbnail || null,
-      createdBy: req.user.id,
-      cloudinaryPublicId: result.key,
-    };
-
-    const audio = await AudioSermon.create(audioData);
-    const notification = await Notification.create({
-      type: 'audio',
-      title: 'Audio mpya imewekwa',
-      body: audio.title,
-      url: audio.audio_url,
-      mediaId: audio.id,
-      dedupeKey: `audio:${audio.id}`,
-    }).catch((error) => console.error('Create audio notification error:', error.message));
-
-    if (notification) emitNotificationChanged('created', notification);
-    emitMediaChanged('created', 'audio', audio);
-    return res.status(201).json(audio);
-  } catch (err) {
-    console.error('Error in createAudio:', err);
-    res.status(500).json({ error: err.message });
+    if (coverFile) {
+      coverResult = await uploadImage(coverFile.path, {
+        title: `${value.title} cover`,
+        originalName: coverFile.originalname,
+        contentType: coverFile.mimetype,
+      });
+    }
+  } finally {
+    await cleanup([audioFile, coverFile]);
   }
+
+  const audio = await AudioSermon.create({
+    title: value.title,
+    description: value.description,
+    audioUrl: result.key,
+    duration: value.duration || '',
+    thumbnail: coverResult?.key || toStoredMedia(value.thumbnail) || null,
+    createdBy: req.user.id,
+    cloudinaryPublicId: result.key,
+    seriesId: value.seriesId || null,
+  });
+  const full = await AudioSermon.findById(audio.id);
+  const serialized = serializeAudio(full || audio, req);
+
+  const notification = await Notification.create({
+    type: 'audio',
+    title: 'Audio mpya imewekwa',
+    body: audio.title,
+    url: audio.audio_url,
+    mediaId: audio.id,
+    dedupeKey: `audio:${audio.id}`,
+  }).catch((err) => {
+    console.error('Create audio notification error:', err.message);
+    return null;
+  });
+
+  if (notification) emitNotificationChanged('created', notification);
+  emitMediaChanged('created', 'audio', serialized);
+  return res.status(201).json(serialized);
 };
 
 exports.updateAudio = async (req, res) => {
-  try {
-    const current = await AudioSermon.findById(req.params.id);
-    if (!current) return res.status(404).json({ error: 'Audio not found' });
-
-    const title = req.body.title?.trim();
-    const description = req.body.description?.trim() ?? '';
-    if (!title || title.length < 3 || title.length > 100) {
-      return res.status(400).json({ error: 'Title must be 3 to 100 characters' });
-    }
-    if (description.length > 500) {
-      return res.status(400).json({ error: 'Description cannot exceed 500 characters' });
-    }
-
-    const audio = await AudioSermon.update(req.params.id, {
-      title,
-      description,
-      thumbnail: req.body.thumbnail ?? current.thumbnail,
-      duration: req.body.duration ?? current.duration,
-    });
-    emitMediaChanged('updated', 'audio', audio);
-    return res.json(audio);
-  } catch (err) {
-    console.error('Update audio error:', err);
-    return res.status(500).json({ error: 'Failed to update audio' });
+  const current = await AudioSermon.findById(req.params.id);
+  if (!current) return res.status(404).json({ error: 'Audio haijapatikana' });
+  if (req.body.seriesId && !(await Series.findById(req.body.seriesId))) {
+    return res.status(400).json({ error: 'Series haijapatikana' });
   }
+
+  const audio = await AudioSermon.update(req.params.id, {
+    title: req.body.title,
+    description: req.body.description,
+    thumbnail: req.body.thumbnail !== undefined ? toStoredMedia(req.body.thumbnail) : current.thumbnail,
+    duration: req.body.duration !== undefined ? req.body.duration : current.duration,
+    seriesId: req.body.seriesId === '' ? null : req.body.seriesId,
+  });
+  const serialized = serializeAudio(await AudioSermon.findById(audio.id), req);
+  emitMediaChanged('updated', 'audio', serialized);
+  return res.json(serialized);
 };
 
 exports.deleteAudio = async (req, res) => {
-  try {
-    const audio = await AudioSermon.deleteById(req.params.id);
-    if (!audio) return res.status(404).json({ error: 'Audio not found' });
+  const audio = await AudioSermon.deleteById(req.params.id);
+  if (!audio) return res.status(404).json({ error: 'Audio haijapatikana' });
 
-    const r2Key = extractR2Key(audio.cloudinary_public_id) || extractR2Key(audio.audio_url);
-    if (r2Key) {
-      await deleteObject(r2Key);
-    } else {
-      const publicId = audio.cloudinary_public_id || extractCloudinaryPublicId(audio.audio_url);
-      if (publicId) await deleteFile(publicId);
-    }
-
-    const coverR2Key = extractR2Key(audio.thumbnail);
-    if (coverR2Key) {
-      await deleteObject(coverR2Key);
-    } else {
-      const coverPublicId = extractCloudinaryPublicId(audio.thumbnail);
-      if (coverPublicId) await deleteFile(coverPublicId, 'image');
-    }
-
-    emitMediaChanged('deleted', 'audio', { id: audio.id });
-    return res.json({ message: 'Audio deleted', id: audio.id });
-  } catch (err) {
-    console.error('Delete audio error:', err);
-    return res.status(500).json({ error: 'Failed to delete audio' });
+  const r2Key = extractR2Key(audio.cloudinary_public_id) || extractR2Key(audio.audio_url);
+  if (r2Key) {
+    await deleteObject(r2Key);
+  } else {
+    const publicId = audio.cloudinary_public_id || extractCloudinaryPublicId(audio.audio_url);
+    if (publicId) await deleteFile(publicId);
   }
+
+  const coverR2Key = extractR2Key(audio.thumbnail);
+  if (coverR2Key) {
+    await deleteObject(coverR2Key);
+  } else {
+    const coverPublicId = extractCloudinaryPublicId(audio.thumbnail);
+    if (coverPublicId) await deleteFile(coverPublicId, 'image');
+  }
+
+  emitMediaChanged('deleted', 'audio', { id: audio.id });
+  return res.json({ message: 'Audio imefutwa', id: audio.id });
 };

@@ -39,6 +39,20 @@ class PrayerRequest {
     return rows;
   }
 
+  static async findByUser(userId, { limit = 50, offset = 0 } = {}) {
+    const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+    const safeOffset = Math.max(Number(offset) || 0, 0);
+    const { rows } = await pool.query(
+      `SELECT id, full_name, message, status, created_at, updated_at
+       FROM prayer_requests
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2 OFFSET $3`,
+      [userId, safeLimit, safeOffset],
+    );
+    return rows;
+  }
+
   static async updateStatus(id, status) {
     const { rows } = await pool.query(
       `UPDATE prayer_requests

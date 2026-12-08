@@ -1,0 +1,32 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	# Compress JSON/HTML only — never video/audio (breaks range requests).
+	encode {
+		gzip
+		zstd
+		match {
+			header Content-Type application/json*
+			header Content-Type text/*
+		}
+	}
+
+	request_body {
+		max_size 600MB
+	}
+
+	# WebSockets (socket.io) are proxied automatically.
+	reverse_proxy api:5000 {
+		transport http {
+			read_timeout 30m
+			write_timeout 30m
+		}
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
