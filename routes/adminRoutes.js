@@ -16,6 +16,7 @@ router.get('/comments', staff, c.listComments);
 // Admins only
 router.get('/stats', admin, c.stats);
 router.get('/users', admin, c.listUsers);
+router.post('/users', admin, validateBody('adminCreateUser'), c.createUser);
 router.patch('/users/:id/role', admin, validateBody('userRole'), c.setUserRole);
 router.post('/notifications', admin, validateBody('broadcast'), c.broadcast);
 

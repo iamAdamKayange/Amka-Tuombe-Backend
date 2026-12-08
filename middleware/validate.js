@@ -129,6 +129,13 @@ const schemas = {
     duration: Joi.number().min(0).max(24 * 3600).default(0),
   }),
 
+  adminCreateUser: Joi.object({
+    email: Joi.string().trim().lowercase().email().max(320).required(),
+    password: password.required(),
+    fullName: Joi.string().trim().min(2).max(100).required(),
+    role: Joi.string().valid('admin', 'moderator', 'user').default('user'),
+  }),
+
   broadcast: Joi.object({
     title: Joi.string().trim().min(3).max(120).required(),
     body: Joi.string().trim().min(3).max(500).required(),

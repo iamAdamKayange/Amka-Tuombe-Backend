@@ -513,6 +513,30 @@ describe('admin website endpoints', () => {
     const feed = await request(app).get('/api/notifications');
     expect(feed.body.map((n) => n.id)).toContain(res.body.id);
   });
+
+  test('admin can create a user who can then log in; moderators cannot', async () => {
+    const boss = await createUser({ email: 'admin3@example.com', role: 'admin' });
+    const res = await request(app).post('/api/admin/users')
+      .set('Authorization', `Bearer ${boss.token}`)
+      .send({ email: 'NewMod@Example.com', password: 'secret12', fullName: 'New Mod', role: 'moderator' });
+    expect(res.status).toBe(201);
+    expect(res.body.role).toBe('moderator');
+
+    const dup = await request(app).post('/api/admin/users')
+      .set('Authorization', `Bearer ${boss.token}`)
+      .send({ email: 'newmod@example.com', password: 'secret12', fullName: 'Dup' });
+    expect(dup.status).toBe(409);
+
+    const login = await request(app).post('/api/auth/login')
+      .send({ email: 'newmod@example.com', password: 'secret12' });
+    expect(login.status).toBe(200);
+    expect(login.body.user.role).toBe('moderator');
+
+    const denied = await request(app).post('/api/admin/users')
+      .set('Authorization', `Bearer ${login.body.token}`)
+      .send({ email: 'x@example.com', password: 'secret12', fullName: 'X' });
+    expect(denied.status).toBe(403);
+  });
 });
 
 describe('infrastructure', () => {

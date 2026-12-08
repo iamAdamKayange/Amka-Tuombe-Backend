@@ -1,3 +1,4 @@
+const bcrypt = require('bcryptjs');
 const pool = require('../config/db');
 const User = require('../models/User');
 const Notification = require('../models/Notification');
@@ -73,6 +74,21 @@ exports.setUserRole = async (req, res) => {
   const user = await User.setRole(req.params.id, req.body.role);
   if (!user) return res.status(404).json({ error: 'Mtumiaji hajapatikana' });
   return res.json(serializeUser(user, req));
+};
+
+// Admin creates an account (e.g. a new moderator) with a starting password.
+exports.createUser = async (req, res) => {
+  if (await User.findByEmail(req.body.email)) {
+    return res.status(409).json({ error: 'Email hii tayari imesajiliwa' });
+  }
+  const passwordHash = await bcrypt.hash(req.body.password, 10);
+  const user = await User.create({
+    email: req.body.email,
+    passwordHash,
+    fullName: req.body.fullName,
+    role: req.body.role,
+  });
+  return res.status(201).json(serializeUser(user, req));
 };
 
 // Recent comments across all videos, for moderation (admins + moderators).
