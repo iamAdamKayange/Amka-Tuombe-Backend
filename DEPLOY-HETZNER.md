@@ -72,7 +72,17 @@ Jaza angalau hivi:
 - `R2_*`, `CLOUDFLARE_*`, `YOUTUBE_*`, `FIREBASE_SERVICE_ACCOUNT_BASE64`: nakili kutoka Render → Environment
 - `SMTP_*`: kwa ajili ya code za "Umesahau password"
 
-## 3. Hamisha database kutoka Render
+## 3a. Kutumia Neon (database ya nje), bila kuhamisha
+
+Weka hizi ndani ya `.env` na uache `COMPOSE_PROFILES` tupu:
+```
+DATABASE_URL=<Neon connection string, DIRECT (host bila "-pooler")>
+DB_SSL=true
+```
+Kabla ya kuwasha kwa mara ya kwanza, fungua **Neon Console → Branches → Create branch**. Hiyo ni nakala ya backup, kwa sababu migration `012` itabadilisha data.
+Kisha: `docker compose up -d --build`
+
+## 3. Hamisha database kutoka Render (Postgres kwenye server hii)
 
 Kwenye Render → Database → **External Database URL**, nakili, kisha:
 

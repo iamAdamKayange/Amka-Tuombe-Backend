@@ -8,8 +8,13 @@ KEEP_DAYS="${BACKUP_KEEP_DAYS:-14}"
 mkdir -p backups
 FILE="backups/amka-$(date +%Y%m%d-%H%M%S).sql.gz"
 
-docker compose exec -T db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-acl \
-  | gzip -9 > "$FILE"
+if [ -n "${DATABASE_URL:-}" ]; then
+  # External database (Neon etc.)
+  docker run --rm postgres:17-alpine pg_dump "$DATABASE_URL" --no-owner --no-acl | gzip -9 > "$FILE"
+else
+  docker compose exec -T db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-acl \
+    | gzip -9 > "$FILE"
+fi
 
 find backups -name 'amka-*.sql.gz' -mtime +"$KEEP_DAYS" -delete
 echo "Backup saved: $FILE ($(du -h "$FILE" | cut -f1))"
