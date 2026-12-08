@@ -129,6 +129,12 @@ const schemas = {
     duration: Joi.number().min(0).max(24 * 3600).default(0),
   }),
 
+  broadcast: Joi.object({
+    title: Joi.string().trim().min(3).max(120).required(),
+    body: Joi.string().trim().min(3).max(500).required(),
+    url: Joi.string().trim().uri().max(2000).allow('', null),
+  }),
+
   userRole: Joi.object({
     role: Joi.string().valid('admin', 'moderator', 'user').required(),
   }),

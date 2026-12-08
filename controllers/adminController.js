@@ -1,5 +1,7 @@
 const pool = require('../config/db');
 const User = require('../models/User');
+const Notification = require('../models/Notification');
+const { emitNotificationChanged } = require('../services/realtimeService');
 const { serializeUser, serializeTeaching } = require('../services/serializers');
 const { pagination, searchTerm } = require('../utils/helpers');
 
@@ -71,4 +73,37 @@ exports.setUserRole = async (req, res) => {
   const user = await User.setRole(req.params.id, req.body.role);
   if (!user) return res.status(404).json({ error: 'Mtumiaji hajapatikana' });
   return res.json(serializeUser(user, req));
+};
+
+// Recent comments across all videos, for moderation (admins + moderators).
+exports.listComments = async (req, res) => {
+  const { limit, offset } = pagination(req.query, { defaultLimit: 50, maxLimit: 100 });
+  const search = searchTerm(req.query.q);
+  const { rows } = await pool.query(
+    `SELECT c.id, c.content, c.created_at, c.edited_at, c.is_pinned, c.likes_count,
+            c.parent_id, c.teaching_id,
+            t.title AS teaching_title,
+            u.id AS user_id, u.full_name AS user_name, u.email AS user_email, u.role AS user_role
+     FROM comments c
+     JOIN users u ON u.id = c.user_id
+     JOIN teachings t ON t.id = c.teaching_id
+     WHERE ($1::text IS NULL OR c.content ILIKE $1 OR u.full_name ILIKE $1 OR t.title ILIKE $1)
+     ORDER BY c.created_at DESC
+     LIMIT $2 OFFSET $3`,
+    [search, limit, offset],
+  );
+  res.json(rows);
+};
+
+// Send a push + in-app notification to everyone.
+exports.broadcast = async (req, res) => {
+  const notification = await Notification.create({
+    type: 'announcement',
+    title: req.body.title,
+    body: req.body.body,
+    url: req.body.url || null,
+    dedupeKey: `announcement:${Date.now()}:${req.user.id}`,
+  });
+  if (notification) emitNotificationChanged('created', notification);
+  res.status(201).json(notification);
 };

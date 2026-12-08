@@ -486,6 +486,35 @@ describe('live schedule, daily verse, admin', () => {
   });
 });
 
+describe('admin website endpoints', () => {
+  test('moderators can list comments; users cannot', async () => {
+    const mod = await createUser({ email: 'mod2@example.com', role: 'moderator' });
+    const ok = await request(app).get('/api/admin/comments').set('Authorization', `Bearer ${mod.token}`);
+    expect(ok.status).toBe(200);
+    expect(Array.isArray(ok.body)).toBe(true);
+    expect(ok.body[0]).toHaveProperty('teaching_title');
+
+    const plain = await createUser({ email: 'plain@example.com' });
+    const denied = await request(app).get('/api/admin/comments').set('Authorization', `Bearer ${plain.token}`);
+    expect(denied.status).toBe(403);
+
+    const stats = await request(app).get('/api/admin/stats').set('Authorization', `Bearer ${mod.token}`);
+    expect(stats.status).toBe(403);
+  });
+
+  test('admin can broadcast an announcement', async () => {
+    const freshAdmin = await createUser({ email: 'admin2@example.com', role: 'admin' });
+    const res = await request(app).post('/api/admin/notifications')
+      .set('Authorization', `Bearer ${freshAdmin.token}`)
+      .send({ title: 'Ibada ya Jumapili', body: 'Karibu wote saa 3 asubuhi' });
+    expect(res.status).toBe(201);
+    expect(res.body.type).toBe('announcement');
+
+    const feed = await request(app).get('/api/notifications');
+    expect(feed.body.map((n) => n.id)).toContain(res.body.id);
+  });
+});
+
 describe('infrastructure', () => {
   test('media route is outside the API limiter and rejects odd keys', async () => {
     const res = await request(app).get('/api/media/r2/secret/../x');
