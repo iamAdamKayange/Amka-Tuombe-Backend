@@ -2,6 +2,7 @@ const pool = require('../config/db');
 
 const SELECT_TEACHING = `
   SELECT t.*,
+         (SELECT COUNT(*) FROM comments c WHERE c.teaching_id = t.id)::int AS comments_count,
          u.full_name AS author_name,
          s.title AS series_title,
          CASE
