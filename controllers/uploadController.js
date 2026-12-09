@@ -1,5 +1,12 @@
 const axios = require('axios');
-const { createDirectUpload, uploadImage } = require('../services/r2Service');
+const {
+  abortMultipartUpload,
+  completeMultipartUpload,
+  createDirectUpload,
+  presignUploadPart,
+  startMultipartUpload,
+  uploadImage,
+} = require('../services/r2Service');
 const { resolveMediaUrl, publicBaseUrl } = require('../services/mediaUrl');
 
 function cleanTitle(value) {
@@ -71,8 +78,8 @@ function isStreamQuotaError(err) {
     /storage capacity exceeded|storage quota|purchase more minutes/i.test(message);
 }
 
-function createR2VideoUpload({ req, title }) {
-  const upload = createDirectUpload({
+async function createR2VideoUpload({ req, title }) {
+  const upload = await createDirectUpload({
     folder: 'videos',
     title,
     originalName: req.query.fileName,
@@ -89,9 +96,69 @@ function createR2VideoUpload({ req, title }) {
     playbackUrl: resolveMediaUrl(upload.key, req),
     thumbnailUrl: '',
     expiresIn: upload.expiresIn,
+    // Newer apps upload in resumable parts via /api/upload/multipart/*.
+    multipart: true,
+    partSize: MULTIPART_PART_SIZE,
     fallbackReason: 'cloudflare_stream_quota',
   };
 }
+
+const MULTIPART_PART_SIZE = 8 * 1024 * 1024; // 8 MB (R2 minimum is 5 MB)
+const KEY_PATTERN = /^videos\/[A-Za-z0-9._-]+$/;
+
+function badRequest(res, message) {
+  return res.status(400).json({ error: message });
+}
+
+exports.startMultipart = async (req, res) => {
+  const title = cleanTitle(req.body?.title);
+  const { key, uploadId } = await startMultipartUpload({
+    folder: 'videos',
+    title,
+    originalName: req.body?.fileName,
+    contentType: req.body?.contentType,
+  });
+  return res.status(201).json({
+    key,
+    uploadId,
+    partSize: MULTIPART_PART_SIZE,
+    playbackUrl: resolveMediaUrl(key, req),
+  });
+};
+
+exports.multipartPartUrls = async (req, res) => {
+  const { key, uploadId } = req.body || {};
+  const partNumbers = Array.isArray(req.body?.partNumbers) ? req.body.partNumbers : [];
+  if (!KEY_PATTERN.test(key || '') || !uploadId) return badRequest(res, 'key/uploadId si sahihi');
+  if (!partNumbers.length || partNumbers.length > 100) return badRequest(res, 'partNumbers 1-100 zinahitajika');
+  const urls = {};
+  for (const n of partNumbers) {
+    const partNumber = Number(n);
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+      return badRequest(res, `partNumber si sahihi: ${n}`);
+    }
+    urls[partNumber] = await presignUploadPart({ key, uploadId, partNumber });
+  }
+  return res.json({ urls });
+};
+
+exports.completeMultipart = async (req, res) => {
+  const { key, uploadId, parts } = req.body || {};
+  if (!KEY_PATTERN.test(key || '') || !uploadId) return badRequest(res, 'key/uploadId si sahihi');
+  if (!Array.isArray(parts) || !parts.length) return badRequest(res, 'parts zinahitajika');
+  if (parts.some((p) => !Number.isInteger(Number(p.partNumber)) || !p.etag)) {
+    return badRequest(res, 'Kila part inahitaji partNumber na etag');
+  }
+  await completeMultipartUpload({ key, uploadId, parts });
+  return res.json({ key, playbackUrl: resolveMediaUrl(key, req) });
+};
+
+exports.abortMultipart = async (req, res) => {
+  const { key, uploadId } = req.body || {};
+  if (!KEY_PATTERN.test(key || '') || !uploadId) return badRequest(res, 'key/uploadId si sahihi');
+  await abortMultipartUpload({ key, uploadId });
+  return res.json({ ok: true });
+};
 
 exports.getUploadSignature = async (req, res) => {
   const type = ['video', 'audio', 'image'].includes(req.query.type) ? req.query.type : 'video';
@@ -118,7 +185,7 @@ exports.getUploadSignature = async (req, res) => {
   } catch (err) {
     if (isStreamQuotaError(err)) {
       console.warn('Cloudflare Stream quota exceeded. Falling back to R2 video upload.');
-      return res.json(createR2VideoUpload({ req, title }));
+      return res.json(await createR2VideoUpload({ req, title }));
     }
     if (!err.response) throw err;
 

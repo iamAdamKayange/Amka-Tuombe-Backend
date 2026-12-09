@@ -1,35 +1,17 @@
 const fs = require('fs');
 const fsp = require('fs').promises;
 const path = require('path');
-const crypto = require('crypto');
 const {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
+  UploadPartCommand,
 } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const s3 = require('../config/r2');
-
-function hmac(key, value, encoding) {
-  return crypto.createHmac('sha256', key).update(value).digest(encoding);
-}
-
-function sha256(value, encoding = 'hex') {
-  return crypto.createHash('sha256').update(value).digest(encoding);
-}
-
-function amzDateParts(date = new Date()) {
-  const iso = date.toISOString().replace(/[:-]|\.\d{3}/g, '');
-  return {
-    amzDate: iso,
-    dateStamp: iso.slice(0, 8),
-  };
-}
-
-function encodePathPart(value) {
-  return encodeURIComponent(value).replace(/[!'()*]/g, (char) =>
-    `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-}
 
 function safeKeyPart(value) {
   return (value || 'upload')
@@ -52,71 +34,83 @@ function publicUrlForKey(key) {
   return `${endpoint}/${bucket}/${encodeURI(key)}`;
 }
 
-function presignPutObject({ key, expiresIn = 3600 }) {
-  const accessKeyId = process.env.R2_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
-  const endpoint = process.env.R2_ENDPOINT;
+// Presigned URLs come from the official AWS SDK signer (SigV4) so R2
+// accepts them exactly; the app PUTs bytes straight to R2.
+async function presignPutObject({ key, expiresIn = 3600 }) {
   const bucket = process.env.R2_BUCKET;
-
-  if (!accessKeyId || !secretAccessKey || !endpoint || !bucket) {
+  if (!process.env.R2_ACCESS_KEY_ID || !process.env.R2_SECRET_ACCESS_KEY || !process.env.R2_ENDPOINT || !bucket) {
     throw new Error('R2 env hazijakamilika.');
   }
-
-  const url = new URL(endpoint);
-  const host = url.host;
-  const region = 'auto';
-  const service = 's3';
-  const { amzDate, dateStamp } = amzDateParts();
-  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-  const canonicalUri = `/${encodePathPart(bucket)}/${key
-    .split('/')
-    .map(encodePathPart)
-    .join('/')}`;
-
-  const query = {
-    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-    'X-Amz-Content-Sha256': 'UNSIGNED-PAYLOAD',
-    'X-Amz-Credential': `${accessKeyId}/${credentialScope}`,
-    'X-Amz-Date': amzDate,
-    'X-Amz-Expires': String(expiresIn),
-    'X-Amz-SignedHeaders': 'host',
-  };
-  const canonicalQuery = Object.keys(query)
-    .sort()
-    .map((name) => `${encodeURIComponent(name)}=${encodeURIComponent(query[name])}`)
-    .join('&');
-  const canonicalRequest = [
-    'PUT',
-    canonicalUri,
-    canonicalQuery,
-    `host:${host}\n`,
-    'host',
-    'UNSIGNED-PAYLOAD',
-  ].join('\n');
-  const stringToSign = [
-    'AWS4-HMAC-SHA256',
-    amzDate,
-    credentialScope,
-    sha256(canonicalRequest),
-  ].join('\n');
-  const dateKey = hmac(`AWS4${secretAccessKey}`, dateStamp);
-  const regionKey = hmac(dateKey, region);
-  const serviceKey = hmac(regionKey, service);
-  const signingKey = hmac(serviceKey, 'aws4_request');
-  const signature = hmac(signingKey, stringToSign, 'hex');
-
-  return `${url.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+  return getSignedUrl(s3, new PutObjectCommand({ Bucket: bucket, Key: key }), { expiresIn });
 }
 
-function createDirectUpload({ folder, title, originalName, fallbackExtension = '.bin', expiresIn }) {
+async function createDirectUpload({ folder, title, originalName, fallbackExtension = '.bin', expiresIn }) {
   const extension = path.extname(originalName || '') || fallbackExtension;
   const key = `${folder}/${Date.now()}_${safeKeyPart(title)}${extension}`;
 
   return {
     key,
-    uploadUrl: presignPutObject({ key, expiresIn }),
+    uploadUrl: await presignPutObject({ key, expiresIn }),
     expiresIn: expiresIn || Number(process.env.CF_UPLOAD_EXPIRY || 3600),
   };
+}
+
+function safeExtension(originalName, fallback) {
+  return (path.extname(originalName || '') || fallback || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9.]/g, '')
+    .slice(0, 8);
+}
+
+/*
+ * Resumable multipart upload for large videos from phones: the app sends
+ * the file in parts (each retried on its own) instead of one huge PUT that
+ * dies when the mobile connection drops.
+ */
+async function startMultipartUpload({ folder = 'videos', title, originalName, contentType }) {
+  const bucket = process.env.R2_BUCKET;
+  if (!bucket) throw new Error('R2_BUCKET haijawekwa kwenye env.');
+  const key = `${folder}/${Date.now()}_${safeKeyPart(title)}${safeExtension(originalName, '.mp4')}`;
+  const result = await s3.send(new CreateMultipartUploadCommand({
+    Bucket: bucket,
+    Key: key,
+    ContentType: contentType || 'video/mp4',
+  }));
+  return { key, uploadId: result.UploadId };
+}
+
+function presignUploadPart({ key, uploadId, partNumber, expiresIn = 6 * 3600 }) {
+  return getSignedUrl(s3, new UploadPartCommand({
+    Bucket: process.env.R2_BUCKET,
+    Key: key,
+    UploadId: uploadId,
+    PartNumber: partNumber,
+  }), { expiresIn });
+}
+
+async function completeMultipartUpload({ key, uploadId, parts }) {
+  const sorted = [...parts]
+    .map((p) => ({ PartNumber: Number(p.partNumber), ETag: String(p.etag) }))
+    .sort((a, b) => a.PartNumber - b.PartNumber);
+  await s3.send(new CompleteMultipartUploadCommand({
+    Bucket: process.env.R2_BUCKET,
+    Key: key,
+    UploadId: uploadId,
+    MultipartUpload: { Parts: sorted },
+  }));
+  return { key };
+}
+
+async function abortMultipartUpload({ key, uploadId }) {
+  try {
+    await s3.send(new AbortMultipartUploadCommand({
+      Bucket: process.env.R2_BUCKET,
+      Key: key,
+      UploadId: uploadId,
+    }));
+  } catch (error) {
+    console.warn('R2 abort multipart failed:', error.message);
+  }
 }
 
 async function removeLocalFile(localPath) {
@@ -230,6 +224,11 @@ function extractR2Key(url) {
 }
 
 module.exports = {
+  startMultipartUpload,
+  presignUploadPart,
+  completeMultipartUpload,
+  abortMultipartUpload,
+  presignPutObject,
   uploadAudio,
   uploadImage,
   createDirectUpload,

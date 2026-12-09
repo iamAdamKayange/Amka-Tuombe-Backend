@@ -43,7 +43,7 @@ class PrayerRequest {
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
     const safeOffset = Math.max(Number(offset) || 0, 0);
     const { rows } = await pool.query(
-      `SELECT id, full_name, message, status, created_at, updated_at
+      `SELECT id, full_name, message, status, admin_reply, replied_at, created_at, updated_at
        FROM prayer_requests
        WHERE user_id = $1
        ORDER BY created_at DESC
@@ -53,13 +53,18 @@ class PrayerRequest {
     return rows;
   }
 
-  static async updateStatus(id, status) {
+  // reply: undefined keeps the current answer, '' clears it.
+  static async updateStatus(id, status, reply) {
     const { rows } = await pool.query(
-      `UPDATE prayer_requests
-       SET status = $1
-       WHERE id = $2
-       RETURNING *`,
-      [status, id],
+      `WITH previous AS (SELECT status AS old_status, admin_reply AS old_reply FROM prayer_requests WHERE id = $2)
+       UPDATE prayer_requests p
+       SET status = $1,
+           admin_reply = CASE WHEN $3::boolean THEN NULLIF($4::text, '') ELSE p.admin_reply END,
+           replied_at = CASE WHEN $3::boolean AND NULLIF($4::text, '') IS NOT NULL THEN NOW() ELSE p.replied_at END
+       FROM previous
+       WHERE p.id = $2
+       RETURNING p.*, previous.old_status, previous.old_reply`,
+      [status, id, reply !== undefined && reply !== null, reply || ''],
     );
     return rows[0];
   }

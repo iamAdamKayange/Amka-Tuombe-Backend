@@ -48,6 +48,7 @@ const schemas = {
     cloudinaryPublicId: Joi.string().max(300).allow('', null),
     streamUid: Joi.string().trim().pattern(/^[a-fA-F0-9]{32}$/).allow('', null),
     seriesId: optionalUuid,
+    isShort: Joi.boolean().default(false),
   }),
 
   updateMedia: Joi.object({
@@ -56,6 +57,7 @@ const schemas = {
     thumbnail: mediaRef.allow('', null),
     duration: Joi.string().trim().max(20).allow('', null),
     seriesId: optionalUuid,
+    isShort: Joi.boolean(),
   }),
 
   createAudio: Joi.object({
@@ -93,6 +95,7 @@ const schemas = {
   prayerStatus: Joi.object({
     status: Joi.string().valid('new', 'praying', 'done').required()
       .messages({ 'any.only': 'Status si sahihi', 'any.required': 'Status si sahihi' }),
+    reply: Joi.string().trim().max(1000).allow('', null),
   }),
 
   startLive: Joi.object({

@@ -1,6 +1,7 @@
 const PrayerRequest = require('../models/PrayerRequest');
 const { emitPrayerChanged, emitToUser } = require('../services/realtimeService');
 const { sendPushToAdmins, sendPushToUser } = require('../services/pushNotificationService');
+const { sendMail } = require('../services/emailService');
 
 const STATUS_MESSAGES = {
   praying: 'Ombi lako linaombewa sasa hivi. Mungu akubariki.',
@@ -46,27 +47,76 @@ exports.getPrayerRequests = async (req, res) => {
   }));
 };
 
-exports.updatePrayerStatus = async (req, res) => {
-  const prayer = await PrayerRequest.updateStatus(req.params.id, req.body.status);
-  if (!prayer) return res.status(404).json({ error: 'Ombi halijapatikana' });
+const STATUS_LABELS = { new: 'Limepokelewa', praying: 'Linaombewa', done: 'Limeombewa' };
 
-  emitPrayerChanged('updated', prayer);
+function feedbackEmail(prayer, statusMessage, reply) {
+  const name = prayer.full_name && prayer.full_name !== 'Mgeni' ? prayer.full_name : '';
+  const lines = [
+    name ? `Shalom ${name},` : 'Shalom,',
+    '',
+    statusMessage || `Hali ya ombi lako: ${STATUS_LABELS[prayer.status] || prayer.status}.`,
+  ];
+  if (reply) lines.push('', 'Ujumbe kutoka kwa Mwalimu Ayubu Mwafyela:', reply);
+  lines.push('', 'Ombi lako:', `"${prayer.message.slice(0, 500)}"`, '', 'Mungu akubariki,', 'AmkaTuombe TV');
+  return lines.join('\n');
+}
 
-  // Let the person who asked know their request is being prayed for.
-  const message = STATUS_MESSAGES[prayer.status];
-  if (prayer.user_id && message) {
-    emitToUser(prayer.user_id, 'my-prayer:changed', { id: prayer.id, status: prayer.status });
-    sendPushToUser(prayer.user_id, {
+/*
+ * Feedback to the person who asked. Sent only when something changed:
+ *  - in-app (socket) update to "Maombi yangu" when they have an account,
+ *  - push notification to their phones,
+ *  - email when they left one (works for guests too).
+ */
+async function deliverPrayerFeedback(prayer) {
+  const statusChanged = prayer.old_status !== prayer.status;
+  const replyChanged = Boolean(prayer.admin_reply) && prayer.admin_reply !== prayer.old_reply;
+  if (!statusChanged && !replyChanged) return { push: false, email: false };
+
+  const statusMessage = statusChanged ? STATUS_MESSAGES[prayer.status] : null;
+  const reply = replyChanged ? prayer.admin_reply : null;
+  const body = reply ? `Mwalimu amekujibu: ${reply}` : statusMessage;
+  const delivered = { push: false, email: false };
+  if (!body) return delivered;
+
+  if (prayer.user_id) {
+    emitToUser(prayer.user_id, 'my-prayer:changed', {
       id: prayer.id,
+      status: prayer.status,
+      admin_reply: prayer.admin_reply,
+      replied_at: prayer.replied_at,
+    });
+    delivered.push = true;
+    sendPushToUser(prayer.user_id, {
+      id: `${prayer.id}:${Date.now()}`,
       type: 'prayer',
-      title: 'Ombi lako',
-      body: message,
+      title: reply ? 'Jibu la ombi lako' : 'Ombi lako',
+      body: body.slice(0, 220),
       media_id: prayer.id,
       url: 'my_prayers',
     }).catch((error) => console.error('Prayer user push error:', error.message));
   }
 
-  return res.json(prayer);
+  const email = prayer.email || prayer.user_email;
+  if (email) {
+    delivered.email = true;
+    sendMail({
+      to: email,
+      subject: reply ? 'Jibu la ombi lako - AmkaTuombe TV' : 'Habari za ombi lako - AmkaTuombe TV',
+      text: feedbackEmail(prayer, statusMessage, reply),
+    }).catch((error) => console.error('Prayer feedback email error:', error.message));
+  }
+  return delivered;
+}
+
+exports.updatePrayerStatus = async (req, res) => {
+  const prayer = await PrayerRequest.updateStatus(req.params.id, req.body.status, req.body.reply);
+  if (!prayer) return res.status(404).json({ error: 'Ombi halijapatikana' });
+
+  const { old_status: _oldStatus, old_reply: _oldReply, ...clean } = prayer;
+  emitPrayerChanged('updated', clean);
+  const delivered = await deliverPrayerFeedback(prayer);
+
+  return res.json({ ...clean, delivered });
 };
 
 exports.deletePrayerRequest = async (req, res) => {

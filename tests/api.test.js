@@ -8,6 +8,21 @@ const migrate = require('../db/migrate');
 const app = require('../app');
 const emailService = require('../services/emailService');
 
+// Real S3 client (so presigning works) with network calls stubbed.
+jest.mock('../config/r2', () => {
+  const { S3Client } = jest.requireActual('@aws-sdk/client-s3');
+  const client = new S3Client({
+    region: 'auto',
+    endpoint: 'https://acc.r2.cloudflarestorage.com',
+    forcePathStyle: true,
+    credentials: { accessKeyId: 'test-key', secretAccessKey: 'test-secret' },
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+  });
+  client.send = jest.fn();
+  return client;
+});
+const r2 = require('../config/r2');
+
 const migrationsDir = path.join(__dirname, '..', 'db', 'migrations');
 
 async function resetDatabase() {
@@ -569,5 +584,127 @@ describe('infrastructure', () => {
   test('stream webhook rejects unsigned requests', async () => {
     const res = await request(app).post('/api/webhooks/cloudflare-stream').send({ uid: 'x' });
     expect(res.status).toBe(401);
+  });
+});
+
+describe('shorts feed', () => {
+  test('shorts are kept out of the normal feed and served with type=short', async () => {
+    const boss = await createUser({ email: 'shorts-admin@example.com', role: 'admin' });
+    const auth = { Authorization: `Bearer ${boss.token}` };
+    const short = await request(app).post('/api/teachings').set(auth)
+      .send({ title: 'Short ya imani', url: 'videos/1_short.mp4', isShort: true });
+    expect(short.status).toBe(201);
+    expect(short.body.is_short).toBe(true);
+    const long = await request(app).post('/api/teachings').set(auth)
+      .send({ title: 'Fundisho refu', url: 'videos/2_long.mp4' });
+    expect(long.body.is_short).toBe(false);
+
+    const feed = await request(app).get('/api/teachings');
+    const ids = feed.body.map((t) => t.id);
+    expect(ids).toContain(long.body.id);
+    expect(ids).not.toContain(short.body.id);
+
+    const shorts = await request(app).get('/api/teachings?type=short');
+    expect(shorts.body.map((t) => t.id)).toEqual([short.body.id]);
+
+    // likes and comments work on shorts like any video
+    const liked = await request(app).post(`/api/teachings/${short.body.id}/like`).set(auth);
+    expect(liked.status).toBe(200);
+    const comment = await request(app).post(`/api/teachings/${short.body.id}/comments`).set(auth)
+      .send({ content: 'Amina!' });
+    expect(comment.status).toBe(201);
+
+    const moved = await request(app).patch(`/api/teachings/${long.body.id}`).set(auth)
+      .send({ title: 'Fundisho refu', isShort: true });
+    expect(moved.body.is_short).toBe(true);
+  });
+});
+
+describe('prayer feedback', () => {
+  test('reply reaches the requester by email once, and is shown in Maombi yangu', async () => {
+    const boss = await createUser({ email: 'pastor@example.com', role: 'admin' });
+    const member = await createUser({ email: 'member@example.com' });
+    const prayer = await request(app).post('/api/prayers')
+      .set('Authorization', `Bearer ${member.token}`)
+      .send({ message: 'Niombee afya yangu' });
+    emailService._sentInTests.length = 0;
+
+    const res = await request(app).patch(`/api/prayers/${prayer.body.id}/status`)
+      .set('Authorization', `Bearer ${boss.token}`)
+      .send({ status: 'praying', reply: 'Tunakuombea, usiogope.' });
+    expect(res.status).toBe(200);
+    expect(res.body.admin_reply).toBe('Tunakuombea, usiogope.');
+    expect(res.body.delivered).toEqual({ push: true, email: true });
+    expect(res.body.old_status).toBeUndefined();
+    expect(emailService._sentInTests).toHaveLength(1);
+    expect(emailService._sentInTests[0].to).toBe('member@example.com');
+    expect(emailService._sentInTests[0].text).toContain('Tunakuombea, usiogope.');
+
+    // Same status and same reply again: nothing new is sent.
+    const again = await request(app).patch(`/api/prayers/${prayer.body.id}/status`)
+      .set('Authorization', `Bearer ${boss.token}`)
+      .send({ status: 'praying' });
+    expect(again.body.delivered).toEqual({ push: false, email: false });
+    expect(again.body.admin_reply).toBe('Tunakuombea, usiogope.');
+    expect(emailService._sentInTests).toHaveLength(1);
+
+    const mine = await request(app).get('/api/prayers/mine').set('Authorization', `Bearer ${member.token}`);
+    const mineRow = mine.body.find((p) => p.id === prayer.body.id);
+    expect(mineRow.admin_reply).toBe('Tunakuombea, usiogope.');
+    expect(mineRow.replied_at).toBeTruthy();
+  });
+
+  test('guest who left an email gets the status by email', async () => {
+    const boss = await createUser({ email: 'pastor2@example.com', role: 'admin' });
+    const prayer = await request(app).post('/api/prayers')
+      .send({ message: 'Niombee safari', fullName: 'Mgeni B', email: 'guest@example.com' });
+    emailService._sentInTests.length = 0;
+    const res = await request(app).patch(`/api/prayers/${prayer.body.id}/status`)
+      .set('Authorization', `Bearer ${boss.token}`)
+      .send({ status: 'done' });
+    expect(res.body.delivered).toEqual({ push: false, email: true });
+    expect(emailService._sentInTests[0].to).toBe('guest@example.com');
+  });
+});
+
+describe('resumable R2 video upload', () => {
+  beforeAll(() => {
+    process.env.R2_ACCESS_KEY_ID = 'test-key';
+    process.env.R2_SECRET_ACCESS_KEY = 'test-secret';
+    process.env.R2_ENDPOINT = 'https://acc.r2.cloudflarestorage.com';
+    process.env.R2_BUCKET = 'amka';
+  });
+
+  test('start → part urls → complete', async () => {
+    const boss = await createUser({ email: 'uploader@example.com', role: 'admin' });
+    const auth = { Authorization: `Bearer ${boss.token}` };
+    r2.send.mockResolvedValueOnce({ UploadId: 'up-123' });
+    const start = await request(app).post('/api/upload/multipart/start').set(auth)
+      .send({ title: 'Ibada Kuu', fileName: 'ibada.MP4', contentType: 'video/mp4' });
+    expect(start.status).toBe(201);
+    expect(start.body.uploadId).toBe('up-123');
+    expect(start.body.key).toMatch(/^videos\/\d+_ibada_kuu\.mp4$/);
+    expect(start.body.partSize).toBe(8 * 1024 * 1024);
+
+    const urls = await request(app).post('/api/upload/multipart/part-urls').set(auth)
+      .send({ key: start.body.key, uploadId: 'up-123', partNumbers: [1, 2] });
+    expect(urls.status).toBe(200);
+    expect(urls.body.urls['2']).toMatch(/partNumber=2&uploadId=up-123/);
+
+    r2.send.mockResolvedValueOnce({});
+    const done = await request(app).post('/api/upload/multipart/complete').set(auth)
+      .send({ key: start.body.key, uploadId: 'up-123', parts: [{ partNumber: 2, etag: '"b"' }, { partNumber: 1, etag: '"a"' }] });
+    expect(done.status).toBe(200);
+    const completeCall = r2.send.mock.calls.at(-1)[0];
+    expect(completeCall.input.MultipartUpload.Parts.map((p) => p.PartNumber)).toEqual([1, 2]);
+
+    const bad = await request(app).post('/api/upload/multipart/part-urls').set(auth)
+      .send({ key: '../etc/passwd', uploadId: 'x', partNumbers: [1] });
+    expect(bad.status).toBe(400);
+
+    const member = await createUser({ email: 'not-admin-uploader@example.com' });
+    const notAdmin = await request(app).post('/api/upload/multipart/start')
+      .set('Authorization', `Bearer ${member.token}`).send({});
+    expect(notAdmin.status).toBe(403);
   });
 });

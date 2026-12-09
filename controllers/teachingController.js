@@ -33,6 +33,7 @@ exports.getAllTeachings = async (req, res) => {
     userId: viewerId(req),
     seriesId,
     search: searchTerm(req.query.q),
+    type: ['short', 'all'].includes(req.query.type) ? req.query.type : 'video',
   });
   res.json(teachings.map((teaching) => serializeTeaching(teaching, req)));
 };
@@ -139,6 +140,7 @@ exports.createTeaching = async (req, res) => {
     seriesId: body.seriesId || null,
     createdBy: req.user.id,
     status,
+    isShort: body.isShort === true,
   });
 
   const result = status === 'completed' ? await publisher.publish(teaching) : teaching;
@@ -164,6 +166,7 @@ exports.updateTeaching = async (req, res) => {
     thumbnail: req.body.thumbnail !== undefined ? toStoredMedia(req.body.thumbnail) : current.thumbnail,
     duration: req.body.duration !== undefined ? req.body.duration : current.duration,
     seriesId: req.body.seriesId === '' ? null : req.body.seriesId,
+    isShort: req.body.isShort,
   });
   const serialized = serializeTeaching(teaching, req);
   emitMediaChanged('updated', 'video', serialized);

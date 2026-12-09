@@ -27,13 +27,14 @@ class Teaching {
     streamUid,
     seriesId,
     status = 'completed',
+    isShort = false,
   }) {
     const { rows } = await pool.query(
       `INSERT INTO teachings (
          title, description, url, video_url, thumbnail, duration, created_by,
-         cloudinary_public_id, stream_uid, series_id, status, created_at
+         cloudinary_public_id, stream_uid, series_id, status, is_short, created_at
        )
-       VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+       VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
        RETURNING *`,
       [
         title,
@@ -46,20 +47,24 @@ class Teaching {
         streamUid || null,
         seriesId || null,
         status,
+        Boolean(isShort),
       ],
     );
     return rows[0];
   }
 
-  static async findAll({ limit = 20, offset = 0, userId = null, seriesId = null, search = null } = {}) {
+  // type: 'video' (default, long videos only), 'short' or 'all'.
+  static async findAll({ limit = 20, offset = 0, userId = null, seriesId = null, search = null, type = 'video' } = {}) {
+    const shortFilter = type === 'all' ? null : type === 'short';
     const { rows } = await pool.query(
       `${SELECT_TEACHING}
        WHERE t.status = 'completed'
          AND ($2::uuid IS NULL OR t.series_id = $2::uuid)
          AND ($3::text IS NULL OR t.title ILIKE $3 OR t.description ILIKE $3)
+         AND ($6::boolean IS NULL OR t.is_short = $6::boolean)
        ORDER BY t.created_at DESC
        LIMIT $4 OFFSET $5`,
-      [userId, seriesId, search, limit, offset],
+      [userId, seriesId, search, limit, offset, shortFilter],
     );
     return rows;
   }
@@ -128,14 +133,15 @@ class Teaching {
     );
   }
 
-  static async update(id, { title, description, thumbnail, duration, seriesId }) {
+  static async update(id, { title, description, thumbnail, duration, seriesId, isShort }) {
     const { rows } = await pool.query(
       `UPDATE teachings
        SET title = $1,
            description = $2,
            thumbnail = $3,
            duration = $4,
-           series_id = CASE WHEN $6::boolean THEN $5::uuid ELSE series_id END
+           series_id = CASE WHEN $6::boolean THEN $5::uuid ELSE series_id END,
+           is_short = COALESCE($8::boolean, is_short)
        WHERE id = $7
        RETURNING *`,
       [
@@ -146,6 +152,7 @@ class Teaching {
         seriesId || null,
         seriesId !== undefined,
         id,
+        typeof isShort === 'boolean' ? isShort : null,
       ],
     );
     return rows[0];
